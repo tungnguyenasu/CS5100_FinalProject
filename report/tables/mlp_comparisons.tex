@@ -1,0 +1,14 @@
+\begin{tabular}{llcccccc}
+\toprule
+ & & \multicolumn{3}{c}{ROC-AUC} & \multicolumn{3}{c}{F1} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Model & vs. & $\Delta$ & wins & $p$ & $\Delta$ & wins & $p$ \\
+\midrule
+MLP (scratch) & MLP, no dropout / L2 & +0.012 & 15/25 & 0.664 & +0.010 & 13/25 & 0.751 \\
+MLP (scratch) & MLP, no early stopping & +0.003 & 14/25 & 0.801 & -0.008 & 12/25 & 0.797 \\
+MLP (scratch) & MLP, 1 network (no averaging) & +0.029 & 16/25 & 0.298 & +0.030 & 17/25 & 0.414 \\
+MLP (scratch) & GB (Phase 1) & -0.000 & 11/25 & 0.995 & +0.065 & 20/25 & 0.150 \\
+MLP + RFE (nested k) & GB (Phase 1) & +0.034 & 17/25 & 0.281 & +0.109 & 22/25 & 0.024 \\
+MLP + RFE (nested k) & RF (Phase 1, scratch) & +0.012 & 11/25 & 0.664 & +0.088 & 22/25 & 0.031 \\
+\bottomrule
+\end{tabular}

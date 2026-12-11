@@ -210,3 +210,6 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Overleaf upload bundle (regenerate from report/)
+phase2_report_overleaf.zip

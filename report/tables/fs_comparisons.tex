@@ -1,0 +1,12 @@
+\begin{tabular}{llcccccc}
+\toprule
+ & & \multicolumn{3}{c}{ROC-AUC} & \multicolumn{3}{c}{F1} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Model & vs. & $\Delta$ & wins & $p$ & $\Delta$ & wins & $p$ \\
+\midrule
+GB + RFE (nested k) & GB (Phase 1) & -0.014 & 4/25 & 0.578 & -0.008 & 7/25 & 0.782 \\
+RF + RFE (nested k) & RF (Phase 1, scratch) & -0.011 & 4/25 & 0.462 & +0.022 & 15/25 & 0.549 \\
+LR + RFE (nested k) & Logistic regression & +0.011 & 16/25 & 0.611 & +0.021 & 15/25 & 0.556 \\
+MLP + RFE (nested k) & MLP (scratch) & +0.034 & 18/25 & 0.238 & +0.044 & 18/25 & 0.224 \\
+\bottomrule
+\end{tabular}

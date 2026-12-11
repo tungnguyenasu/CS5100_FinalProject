@@ -1,0 +1,635 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{adjustbox}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\graphicspath{{figures/}}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{Predicting Students at Risk of Failing:\\Phase 2 Extensions (Feature Selection, Stacking, Neural Network)}
+\author{Tung Nguyen \\ CS5100 Foundations of Artificial Intelligence, Final Project (solo)}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+%=====================================================================
+\section{Overview}
+%=====================================================================
+The task is to flag students of the UCI \emph{Student Performance} (Math) dataset
+\cite{cortez2008} who are at risk of failing, defined as
+$\texttt{at\_risk} = \mathbf{1}[G3 < 10]$. The period grades $G1, G2, G3$ are removed from
+the inputs, so the prediction must come from the 30 demographic, social and
+school-related attributes alone (56 numeric columns after one-hot encoding). This is a
+hard problem: 395 students, a 2:1 class imbalance (32.9\% at risk), and no strong single
+predictor.
+
+Phase~1 produced a preprocessing pipeline, a scikit-learn \cite{pedregosa2011} gradient
+boosting (GB) pipeline \cite{friedman2001} and a random forest (RF) \cite{breiman2001}
+implemented from scratch. Phase~2 adds three extensions on top of those models, all
+evaluated on the \textbf{full dataset}; section numbers below refer to AIMA
+\cite{russell2021}:
+
+\begin{center}
+\begin{tabular}{p{0.6\linewidth}lc}
+\toprule
+Extension & AIMA section & Scope points \\
+\midrule
+Feature selection (GB-importance recursive feature elimination, nested CV) & -- & 1 \\
+Stacking (Phase~1 GB + scratch RF + logistic regression, $\pm$ MLP) & 19.8.3 & 1 \\
+Neural network (multilayer perceptron written from scratch in NumPy) & 21.1--21.5 & 3 \\
+\midrule
+Total (solo requirement: 4) & & 5 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent All code is in \texttt{phase2/} of the submitted repository;
+\texttt{python -m phase2.run\_experiments} regenerates every table and figure in this report.
+
+%=====================================================================
+\section{Experimental protocol}
+%=====================================================================
+\paragraph{Data.} The Phase~1 \texttt{preprocess\_data} function is reused unchanged:
+\texttt{at\_risk} is computed from the raw $G3$, grade columns are dropped, categoricals are
+one-hot encoded and numeric columns min-max scaled. Because min-max scaling is an affine
+map, every scale-sensitive Phase~2 model re-fits its own scaler on the training fold, which
+yields exactly the transform it would have learned from raw training data, so no test
+information leaks; tree models are invariant to the scaling.
+
+\paragraph{Cross-validation.} With 395 rows, a single 70/30 split (119 test students) is
+too noisy to detect differences of a few AUC points. Every model is therefore evaluated
+with 5-fold stratified cross-validation repeated 5 times (seed 42), giving 25
+train/test evaluations on \emph{identical} folds for all models, so comparisons are paired.
+Everything that is learned (scalers, the feature subset and its size, the stacking
+meta-learner, the network's early-stopping split) is fit on the training fold only.
+
+\paragraph{Metrics.} ROC-AUC (threshold-free ranking quality) is the primary metric;
+PR-AUC (average precision), F1 of the at-risk class and balanced accuracy are also reported,
+the latter two at the model's default 0.5 threshold.
+
+\paragraph{Significance.} Fold scores share training data, so a naive paired $t$-test
+over the 25 folds is badly over-confident. We use the corrected repeated-CV $t$-test of
+Nadeau and Bengio \cite{nadeau2003}, as recommended by Bouckaert and Frank
+\cite{bouckaert2004}: for per-fold differences $d_1,\dots,d_k$ with mean $\bar d$ and
+variance $\hat\sigma^2_d$,
+\begin{equation}
+t = \frac{\bar d}{\sqrt{\left(\frac{1}{k} + \frac{n_{\text{test}}}{n_{\text{train}}}\right)\hat\sigma_d^2}},
+\qquad k = 25,\; \frac{n_{\text{test}}}{n_{\text{train}}} = \frac{79}{316},
+\end{equation}
+compared against a Student $t$ distribution with $k-1$ degrees of freedom. The correction
+term $n_{\text{test}}/n_{\text{train}}=0.25$ dominates $1/k = 0.04$, so this test is far
+more conservative than the naive one; we also report the number of folds (out of 25) in
+which the new model wins.
+
+\paragraph{Baselines.} Table~\ref{tab:baselines} shows the Phase~1 models on the full data
+(RF: 100 trees, depth 6, class-balanced Gini, $\sqrt{d}$ features per split) and a
+class-balanced logistic regression (LR), which is used later as the third stacking model.
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/baselines.tex}\end{adjustbox}
+\caption{Baselines, mean (std) over 25 folds. Bold: best in column.}
+\label{tab:baselines}
+\end{table}
+
+%=====================================================================
+\section{Extension 1: Feature selection (1 point)}
+%=====================================================================
+\subsection{Method}
+With 56 features and only $\approx 316$ training students per fold, many features are
+noise for this task, and noisy dimensions hurt models that cannot ignore them cheaply
+(linear models, neural networks, and RFs that sample $\sqrt{d}$ random features per split).
+Guyon and Elisseeff \cite{guyon2003} distinguish \emph{filters} (score each feature on its
+own), \emph{wrappers} (search subsets using a model) and \emph{embedded} methods (use a
+model's internal importance). We compared two filters and one embedded/wrapper hybrid:
+
+\begin{itemize}
+\item \textbf{ANOVA $F$-score} and \textbf{mutual information} filters: keep the top-$k$
+features by a univariate score.
+\item \textbf{Recursive feature elimination (RFE)} \cite{guyon2002} driven by the Phase~1 GB
+model. GB's impurity importance of feature $j$ averages, over its $M$ trees, the weighted
+impurity decrease of every split on $j$:
+\begin{equation}
+I_j = \frac{1}{M}\sum_{m=1}^{M}\sum_{t \in T_m:\, v(t)=j} \frac{N_t}{N}\,\Delta i(t).
+\end{equation}
+RFE fits GB, drops the least important 20\% of the remaining features, and repeats, giving a
+nested sequence of subsets $S_{56}\supset S_{30}\supset S_{20}\supset S_{15}\supset S_{10}\supset S_5$.
+Unlike a filter, a feature's importance is judged in the context of the others, so
+redundant features are pruned and interacting ones can survive.
+\end{itemize}
+
+\paragraph{Choosing $k$ without bias.} Picking the subset size that scores best on the test
+folds would leak test information into the model and inflate the result; this
+\emph{selection bias} is a well known pitfall of feature selection \cite{ambroise2002}.
+We therefore choose $k$ by \emph{nested} CV: inside each outer training fold, an inner
+5-fold CV runs RFE on the inner training part and scores the downstream model on the inner
+validation part for every $k\in\{5,10,15,20,30,56\}$; the smallest $k$ within 0.001 AUC of
+the best is chosen, RFE is rerun on the whole outer training fold, and only then is the
+outer test fold touched. Selection is applied on top of each downstream model separately
+(GB, scratch RF, LR, and the MLP of Section~\ref{sec:mlp}).
+
+\subsection{Results}
+\paragraph{Filters do not help.} Keeping the top 10 features by ANOVA or mutual information
+lowered ROC-AUC for all three models (GB $0.662\to0.626/0.625$, RF $0.684\to0.640/0.648$,
+LR $0.679\to0.664/0.667$; Table~\ref{tab:fs}). Inspecting the selected sets explains why.
+Each yes/no attribute is one-hot encoded as two mirror-image columns, which receive identical
+univariate scores, so ANOVA spends 4 of its 10 slots on \texttt{higher\_yes}/\texttt{higher\_no}
+and \texttt{schoolsup\_yes}/\texttt{schoolsup\_no}, and it omits \texttt{absences}, a feature
+the model-based ranking keeps in every fold. The mutual-information estimate is noisy on
+$\approx 316$ rows and picks both \texttt{sex\_M} and \texttt{sex\_F}, \texttt{nursery} and
+\texttt{school} ahead of \texttt{absences} or \texttt{goout}.
+
+\paragraph{RFE helps the models that cannot ignore noise.} Figure~\ref{fig:fs_curve} shows
+the RFE curve at fixed $k$. LR and the MLP both peak at $k=10$ (ROC-AUC 0.699 for each, against
+0.679 and 0.662 with all 56 features), and the RF also peaks at $k=10$ (0.686, against 0.684),
+while GB is best with every feature. With $k$ chosen honestly by nested CV
+(Tables~\ref{tab:fs} and~\ref{tab:fs_cmp}):
+\begin{itemize}
+\item \textbf{MLP}: ROC-AUC $0.662\to0.697$ ($+0.034$, better in 18/25 folds), PR-AUC $+0.069$
+(21/25), F1 $+0.044$, balanced accuracy $+0.045$ (23/25). This is the largest gain of any
+model.
+\item \textbf{Logistic regression}: ROC-AUC $0.679\to0.690$ (16/25), PR-AUC $+0.032$, F1
+$+0.021$, balanced accuracy $+0.023$.
+\item \textbf{Scratch RF}: mixed. F1 $+0.022$ (15/25) and balanced accuracy $+0.010$ improve,
+but ROC-AUC drops by $0.011$.
+\item \textbf{GB}: slightly worse on every metric (ROC-AUC $-0.014$).
+\end{itemize}
+The inner CV mostly chose $k=10$ for LR (12/25 folds) and the MLP (13/25), whereas for GB
+and RF it often preferred to keep all 56 features (7/25 folds each; median $k=20$).
+Under the conservative corrected $t$-test none of these single-metric differences reaches
+$p<0.05$ (the strongest are the MLP's balanced accuracy, $p=0.076$, and PR-AUC, $p=0.092$);
+the evidence is the consistency of the gains across folds and metrics.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{fig_fs_curve.png}
+\caption{Mean ROC-AUC against the number of RFE-selected features ($k=56$: no selection).
+This curve uses a fixed $k$ and is descriptive only; the honest estimate, with $k$ chosen
+by nested CV, is in Table~\ref{tab:fs}.}
+\label{fig:fs_curve}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/feature_selection.tex}\end{adjustbox}
+\caption{Feature selection on top of each model (mean (std) over 25 folds). Filters keep
+the top 10 features; RFE chooses $k$ by nested CV.}
+\label{tab:fs}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/fs_comparisons.tex}\end{adjustbox}
+\caption{Nested-CV RFE vs.\ the same model on all 56 features: mean paired difference,
+folds won out of 25, and corrected $t$-test $p$-value.}
+\label{tab:fs_cmp}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\linewidth]{fig_fs_features.png}
+\caption{How often each feature was kept by the nested RFE (LR downstream) across the 25
+outer folds; the 15 most frequent features are shown.}
+\label{fig:fs_features}
+\end{figure}
+
+\subsection{Discussion}
+\paragraph{Who benefits, and why.} Feature selection helps in proportion to how badly a
+model handles irrelevant inputs. Gradient boosting already performs \emph{embedded}
+selection: every split greedily picks the single most useful feature, so an irrelevant
+feature is rarely used, and removing features only takes options away while adding the
+variance of choosing a subset from 316 rows. Logistic regression must estimate a
+coefficient for every input, and each noisy coefficient adds variance. The MLP is affected
+most: its first layer has $56\times32$ weights to fit from a few hundred examples, and
+dropping to 10 inputs cuts the network from $\approx2{,}400$ to $\approx900$ parameters.
+This matches Grinsztajn et al.\ \cite{grinsztajn2022}, who found that MLPs are much less
+robust to uninformative features than tree ensembles on tabular data. The RF sits in
+between. It samples $\lfloor\sqrt{d}\rfloor$ candidate features per split, so with 56 mostly
+weak features many splits see no informative candidate; removing them raises F1 and
+balanced accuracy, but it also makes the trees more alike (fewer features to decorrelate
+them), and the ranking quality does not improve.
+
+\paragraph{The cost of choosing $k$.} The best fixed-$k$ scores (0.699 for LR, 0.686 for
+RF) are higher than the nested-CV scores (0.690 and 0.673). The gap of about 0.01 AUC is the
+optimism we would have reported had we picked $k$ by looking at the test folds
+\cite{ambroise2002}. That is as large as most of the effects being measured, which is why
+the nested estimate is the one used in every comparison.
+
+\paragraph{What the selected features say.} Figure~\ref{fig:fs_features} shows that past
+class failures, absences and going out with friends were selected in all 25 folds, followed
+by free time, age, weekend alcohol use, health and study time. Risk is therefore mainly
+predicted by academic history and behaviour, more than by family background or school
+choice. Both columns of the \texttt{schoolsup} pair were sometimes kept together, because
+for two perfectly collinear columns GB credits whichever one it happens to split on; dropping
+one column of each binary pair before selection would avoid this redundancy.
+
+%=====================================================================
+\section{Extension 3: Neural network from scratch (3 points)}
+\label{sec:mlp}
+%=====================================================================
+\subsection{Method}
+The data are a fixed-length vector of attributes per student with no sequence or set
+structure, so recurrent networks or Transformers have nothing to exploit; we implement the
+architecture that matches the data, a fully connected feed-forward network (multilayer
+perceptron, AIMA 21.1), from scratch in NumPy (\texttt{phase2/mlp.py}). For an input
+$\mathbf{x}\in[0,1]^{d}$ (scaled with training-fold statistics),
+\begin{align}
+\mathbf{h}^{(0)} &= \mathbf{x}, \qquad
+\mathbf{h}^{(l)} = \operatorname{ReLU}\!\left(W^{(l)\top}\mathbf{h}^{(l-1)} + \mathbf{b}^{(l)}\right)\odot
+\frac{\mathbf{m}^{(l)}}{1-q},\quad l=1,2,\\
+\hat p(\mathbf{x}) &= \sigma\!\left(\mathbf{w}^{\top}\mathbf{h}^{(2)} + b\right),
+\end{align}
+with hidden widths 32 and 16, and dropout masks $m^{(l)}_u\sim\mathrm{Bernoulli}(1-q)$
+during training only ($q=0.5$; ``inverted'' dropout \cite{srivastava2014}, so no rescaling
+is needed at test time). Weights use He initialisation \cite{he2015}. The loss is a
+class-weighted cross-entropy plus L2 weight decay,
+\begin{equation}
+\mathcal{L}(\theta) = -\frac{1}{\sum_i w_i}\sum_i w_i\left[y_i\log\hat p_i + (1-y_i)\log(1-\hat p_i)\right]
++ \frac{\lambda}{2}\sum_l \lVert W^{(l)}\rVert_F^2,
+\qquad w_i = \frac{n}{2\,n_{y_i}},
+\end{equation}
+where the weights $w_i$ make both classes contribute equally (without them a network on 2:1
+data learns to under-predict the minority class), and $\lambda = 10^{-2}$.
+
+\paragraph{Backpropagation.} For a mini-batch with pre-activations $Z^{(l)}$, activations
+$H^{(l)}$ and dropout masks $M^{(l)}$, the output error is
+$\boldsymbol\delta^{\text{out}}_i = w_i(\hat p_i - y_i)/\sum_j w_j$ (the sigmoid and
+cross-entropy derivatives cancel), and for each layer, from the top down,
+\begin{equation}
+\frac{\partial\mathcal{L}}{\partial W^{(l)}} = H^{(l-1)\top}\Delta^{(l)} + \lambda W^{(l)},\quad
+\frac{\partial\mathcal{L}}{\partial \mathbf{b}^{(l)}} = \mathbf{1}^{\top}\Delta^{(l)},\quad
+\Delta^{(l-1)} = \left(\Delta^{(l)}W^{(l)\top}\right)\odot\mathbf{1}[Z^{(l-1)}>0]\odot M^{(l-1)}.
+\end{equation}
+Parameters are updated with Adam \cite{kingma2015} (step $3\times10^{-3}$, batch size 32).
+The implementation is verified by a finite-difference gradient check (maximum absolute
+error $\approx 10^{-10}$, \texttt{tests/test\_phase2.py}) and by learning a nonlinear
+XOR-like rule to $>90\%$ accuracy.
+
+\paragraph{Generalisation.} 316 training examples are very few for a network with
+$\approx 2{,}400$ parameters, so three regularisers from AIMA 21.5 are combined:
+weight decay, dropout, and \emph{early stopping}: 20\% of the training fold (stratified) is
+held out, training stops after 40 epochs without improvement of the held-out loss, and the
+best weights are restored. Finally, 5 networks with different initialisations and
+early-stopping splits are averaged, which reduces the variance of any single small-data
+network.
+
+\subsection{Results}
+\paragraph{Overfitting is the central problem.} Figure~\ref{fig:mlp_curve} shows a single
+network trained for 300 epochs on one fold. The held-out loss reaches its minimum at epoch
+38 and then rises from about 0.64 to about 0.8, while the training loss keeps falling to
+0.15: after a few dozen epochs the network memorises the training students.
+
+\paragraph{All 56 features.} The final MLP reaches ROC-AUC 0.662 (Table~\ref{tab:mlp}),
+identical to the Phase~1 GB ($-0.000$), and below the RF (0.684). Thanks to the
+class-weighted loss its F1 is much higher than GB's (0.488 vs.\ 0.423, better in 20/25 folds).
+
+\paragraph{Ablations.} Removing each ingredient in turn shows what matters:
+\begin{itemize}
+\item \textbf{Averaging 5 networks} matters most: a single network scores ROC-AUC 0.633
+($-0.029$; PR-AUC $-0.041$, worse in 20/25 folds).
+\item \textbf{Dropout and L2}: without them, ROC-AUC falls to 0.650 ($-0.012$).
+\item \textbf{Early stopping}: training a fixed 300 epochs changes little (0.659), because
+dropout and weight decay already limit overfitting.
+\item \textbf{Wider layers} (64, 32): no gain (0.666), so capacity is not the bottleneck.
+\end{itemize}
+
+\paragraph{With feature selection.} On the nested-CV RFE subset the MLP reaches ROC-AUC
+0.697, PR-AUC 0.578, F1 0.532 and balanced accuracy 0.648, the best ROC-AUC and PR-AUC of
+all models evaluated without selection bias. Compared with the Phase~1 models
+(Table~\ref{tab:mlp_cmp}), it beats GB by $+0.034$ AUC (17/25 folds) and $+0.109$ F1 (22/25,
+$p=0.024$), and the RF by $+0.012$ AUC and $+0.088$ F1 (22/25, $p=0.031$).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{fig_mlp_learning_curve.png}
+\caption{Training and held-out loss of one network trained without early stopping on one
+fold. The held-out loss bottoms out early and then rises while the training loss keeps
+falling; early stopping restores the weights at the marked epoch.}
+\label{fig:mlp_curve}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/mlp.tex}\end{adjustbox}
+\caption{Scratch MLP: final configuration, ablations (each removes one ingredient), and the
+MLP with nested-CV feature selection, against the Phase~1 models.}
+\label{tab:mlp}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/mlp_comparisons.tex}\end{adjustbox}
+\caption{Paired comparisons for the MLP (corrected $t$-test).}
+\label{tab:mlp_cmp}
+\end{table}
+
+\subsection{Discussion}
+On this data a neural network does not come for free. With all features it only ties the
+weakest Phase~1 model on ranking quality, consistent with the general finding that tree
+ensembles remain hard to beat on small tabular datasets \cite{grinsztajn2022}. The
+ablations show that in this regime the variance of the estimate, not the model's capacity,
+is the limiting factor: averaging networks (a form of bagging, AIMA 19.8.1) helps more than
+any architectural change, and the regularisers each give a small additional gain. The
+biggest improvement comes from reducing the input dimension. That is the same variance
+argument again, and it makes the MLP the clearest beneficiary of Extension~1: feature
+selection turns it from the weakest model into the strongest. Its consistent F1 advantage
+over GB comes from the class-weighted loss, which moves the decision boundary towards the
+minority class; GB optimises the unweighted log-loss and therefore under-predicts at-risk
+students at the 0.5 threshold.
+
+%=====================================================================
+\section{Extension 2: Stacking (1 point)}
+%=====================================================================
+\subsection{Method}
+Stacking \cite{wolpert1992} (AIMA 19.8.3) trains a \emph{meta-learner} to combine the
+predictions of several \emph{base} models. Our base models are the Phase~1 GB pipeline, the
+Phase~1 scratch RF and a class-balanced logistic regression; a second variant adds the
+scratch MLP. The meta-learner is an L2-regularised, class-balanced logistic regression
+($C=0.1$) on the base models' probabilities:
+\begin{equation}
+\hat p(\mathbf{x}) = \sigma\!\Big(\beta_0 + \sum_{j=1}^{J}\beta_j\,\hat p_j(\mathbf{x})\Big).
+\end{equation}
+The meta-learner must be trained on predictions the base models made for examples they
+were \emph{not} trained on; otherwise it learns to trust whichever model overfits the most
+(the RF, for instance, is nearly perfect on its own training data). Inside every training
+fold we therefore run an inner 5-fold CV: each base model is fit on four parts and
+predicts the fifth, producing an out-of-fold matrix
+$Z_{ij} = \hat p_j^{(-\kappa(i))}(\mathbf{x}_i)$, where $\kappa(i)$ is the inner fold
+containing student $i$. The meta-learner is fit on $(Z,\mathbf{y})$, and finally each base
+model is refit on the whole training fold for use at test time. The implementation is our
+own (\texttt{phase2/stacking.py}); scikit-learn's \texttt{StackingClassifier} is not used,
+because the scratch RF and MLP are not scikit-learn estimators.
+
+We compare against \emph{soft voting} (unweighted average of the base probabilities), which
+isolates the value of the learned combination, and we also stack on top of feature selection:
+RFE (with $k$ chosen by nested CV, LR scorer) selects a subset on the training fold, which
+RF, LR and the MLP use, while GB keeps all features because selection did not help it
+(Section~3).
+
+\subsection{Results}
+\paragraph{Against the Phase~1 models.} Stacking GB, RF and LR (Table~\ref{tab:stack})
+gives ROC-AUC 0.685 and F1 0.504. Compared with its base models (Table~\ref{tab:stack_cmp}):
+\begin{itemize}
+\item \textbf{vs.\ Phase~1 GB}: $+0.023$ AUC (21/25 folds, $p=0.077$) and $+0.081$ F1
+(21/25, $p=0.048$).
+\item \textbf{vs.\ Phase~1 RF}: equal AUC ($+0.001$) but $+0.060$ F1 (23/25, $p=0.052$).
+\item \textbf{vs.\ logistic regression}: $+0.007$ AUC (16/25) and a slightly lower F1
+($-0.009$).
+\end{itemize}
+
+\paragraph{Variants.} Adding the MLP as a fourth base model changes nothing (ROC-AUC 0.686).
+Stacking on top of feature selection gives the best ensemble: ROC-AUC 0.686, PR-AUC 0.560,
+F1 0.523 and balanced accuracy 0.639. That is $+0.018$ PR-AUC (18/25) and $+0.020$ balanced
+accuracy (16/25) over the plain stack, and $+0.100$ F1 over GB (23/25, $p=0.012$) and
+$+0.079$ F1 over the RF (22/25, $p=0.029$).
+
+\paragraph{Against soft voting.} Unweighted averaging of the same three models has a
+marginally higher ROC-AUC (0.688; stacking wins only 7/25 folds) but a much lower F1 (0.462;
+stacking $+0.041$, 18/25).
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/base_correlations.tex}\end{adjustbox}
+\caption{Mean Spearman correlation between the base models' test-fold predicted
+probabilities (all 56 features, 25 folds).}
+\label{tab:corr}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/stacking.tex}\end{adjustbox}
+\caption{Stacking and soft voting against their base models.}
+\label{tab:stack}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/stacking_comparisons.tex}\end{adjustbox}
+\caption{Paired comparisons for the ensembles (corrected $t$-test).}
+\label{tab:stack_cmp}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{adjustbox}{max width=\linewidth}\input{tables/meta_weights.tex}\end{adjustbox}
+\caption{Meta-learner coefficients $\beta_j$ on each base model's probability, mean (std)
+over the 25 folds.}
+\label{tab:meta}
+\end{table}
+
+\subsection{Discussion}
+\paragraph{Why stacking cannot beat its best member on AUC here.} An ensemble improves on
+its members only when their errors differ. All base models see the same 56 features of
+the same $\approx316$ students, and their rankings are strongly correlated
+(Table~\ref{tab:corr}): Spearman $\rho=0.71$ to $0.78$ among GB, RF and LR, and $\rho=0.89$
+between the MLP and LR, which are both smooth functions of the same scaled inputs. That high
+correlation is why adding the MLP contributes nothing, and why its meta-weight is the
+smallest (0.19, Table~\ref{tab:meta}). GB and LR, the least correlated pair ($\rho=0.71$),
+receive the largest weights. The coefficients are on the probability scale and shrunk by the
+L2 penalty, so they show relative reliance only roughly.
+
+\paragraph{Where the gain comes from.} Soft voting matches stacking in ranking because,
+with a few highly correlated inputs and little data, learned weights add estimation noise
+(their fold-to-fold standard deviation is about 0.1), while equal weights have none. The
+learned combination pays off in the decision: the class-balanced meta-learner places its
+0.5 threshold correctly for a 1:2 class ratio, while the vote averages in GB's unweighted
+probabilities and so flags too few at-risk students. Stacking's benefit in this problem is
+therefore mainly \emph{better-calibrated decisions} (F1, balanced accuracy) built on the
+ranking of the best base models, rather than better ranking itself. For a school, which
+would act on the yes/no flag, that is the part that matters.
+
+%=====================================================================
+\section{Summary}
+%=====================================================================
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{fig_auc_by_model.png}
+\caption{Per-fold ROC-AUC of the Phase~1 models and the main Phase~2 models.}
+\label{fig:summary}
+\end{figure}
+
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+Model & ROC-AUC & PR-AUC & F1 & Bal.\ acc. \\
+\midrule
+GB (Phase 1) & 0.662 & 0.524 & 0.423 & 0.597 \\
+RF (Phase 1, scratch) & 0.684 & 0.548 & 0.444 & 0.613 \\
+\midrule
+LR + RFE (Ext.~1) & 0.690 & 0.561 & \textbf{0.533} & \textbf{0.649} \\
+MLP + RFE (Ext.~1 + 3) & \textbf{0.697} & \textbf{0.578} & 0.532 & 0.648 \\
+Stacking (Ext.~2) & 0.685 & 0.542 & 0.504 & 0.619 \\
+Stacking + RFE (Ext.~1 + 2 + 3) & 0.686 & 0.560 & 0.523 & 0.639 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each extension improved on the Phase~1 models it was added to:
+\begin{itemize}
+\item \textbf{Feature selection} raised every metric for logistic regression and the MLP,
+and F1 and balanced accuracy for the RF. It did not help GB, which already selects
+features internally.
+\item \textbf{The from-scratch MLP} tied GB with all features and became the best model in
+ROC-AUC and PR-AUC once combined with feature selection.
+\item \textbf{Stacking} beat both Phase~1 models in F1 by 0.06--0.10 and matched the best
+of them in ROC-AUC.
+\end{itemize}
+Overall, ROC-AUC rose from 0.662/0.684 (Phase~1 GB/RF) to 0.697, and F1 at the default
+threshold from 0.423/0.444 to 0.53.
+
+The main lesson is about variance. With 395 students, every successful change reduced it:
+fewer inputs, averaged networks, regularisation, an ensemble. Fold-to-fold standard
+deviations of about 0.05 AUC dwarf most of the effects, which is why repeated CV, nested
+selection and a corrected significance test were necessary to tell real gains from noise.
+
+\paragraph{Limitations.}
+\begin{itemize}
+\item \textbf{Small effects.} The ROC-AUC improvements are small, and under the
+conservative corrected $t$-test only some of the F1 improvements reach $p<0.05$. The
+conclusions rest on consistent wins across folds and metrics, not on individual significant
+tests.
+\item \textbf{Some settings were not nested.} A small number of hyperparameters (the MLP's
+dropout, weight decay and width; the RF depth; the meta-learner's $C$) were set from a
+handful of exploratory runs on the same CV folds, so they are not fully nested. Only the
+feature-subset size was tuned by nested CV.
+\item \textbf{Fixed threshold.} All F1 and balanced-accuracy numbers use the default 0.5
+threshold; tuning the threshold, for example on recall for an early-warning system, could
+change the ranking of models on those metrics.
+\item \textbf{One school subject.} Only the Math dataset was used; whether the selected
+features transfer to the Portuguese course data is untested.
+\end{itemize}
+
+%=====================================================================
+\section*{Reflection}
+%=====================================================================
+\paragraph{What was your favorite part of the project?}
+My favorite part was seeing a result come in and then understanding the method that
+produced it. A number in a table only became meaningful to me once I could explain where it
+came from. The clearest example was the neural network: on all 56 features the scratch MLP
+was one of the weakest models, but with feature selection it became the strongest.
+Working through why (a network with about 2,400 weights trained on roughly 300 students is
+dominated by variance, and cutting the inputs to 10 features reduces it to about 900
+weights) made both the neural network and feature selection concrete for me in a way that
+reading about them had not. In the same way, understanding the out-of-fold construction
+in stacking showed me why the meta-learner cannot simply be trained on the base models'
+predictions for their own training data.
+
+\paragraph{What was your least favorite part of the project?}
+My least favorite part was how small the improvements were, together with the time spent
+waiting for experiments to run. After adding three extensions, the best ROC-AUC rose only
+from 0.684 (the Phase~1 random forest) to 0.697, and under the corrected $t$-test most of
+the individual differences were not statistically significant, so it was hard to feel that
+the extra work had clearly paid off. The waiting made this worse: with nested
+cross-validation for feature selection and an inner cross-validation for stacking, the
+full set of experiments took around 25 minutes of computation, so every change to the setup
+meant a long wait before I could see whether it made any difference.
+
+\paragraph{On what topic from the course did your perspective change the most? Did your
+opinion of its usefulness go up or down?}
+My perspective changed the most on four connected topics: ensembles, neural networks,
+feature selection and evaluation methodology. For all of them my opinion of their
+usefulness went up. For \emph{ensembles}, simply averaging five networks was the most
+effective single change to the MLP, and stacking improved F1 over both Phase~1 models. For
+\emph{neural networks}, even a small network written from scratch could become the best
+model once it was given the right inputs. For \emph{feature selection}, the method matters:
+univariate filters made every model worse, while model-based recursive elimination clearly
+helped logistic regression and the MLP.
+
+The biggest change was in how I think about \emph{evaluation}. Before the project I would
+have trusted a single train/test split. Here, the fold-to-fold variation (about 0.05 AUC)
+was larger than most of the effects I was trying to measure, and choosing the number of
+features by looking at the test folds would have inflated the results by about 0.01 AUC,
+as much as some of the improvements themselves. Repeated cross-validation, nested
+selection and a corrected significance test turned out to be necessary to tell real gains
+from noise.
+
+\paragraph{If you had more time, which implemented item would you improve, and how?}
+I would improve how the models are tuned and how their decisions are made. First, only the
+number of selected features was chosen by nested cross-validation; the MLP's dropout,
+weight decay and layer sizes, the random forest's depth and the stacking meta-learner's
+regularization were set from a few exploratory runs on the same folds, so the reported
+results may be slightly optimistic. I would move all of these choices into the inner loop,
+for example with a small grid or random search inside each training fold, exactly as was
+done for the number of features. Second, every F1 and balanced-accuracy number uses a fixed
+0.5 threshold, even though the models' probabilities are calibrated very differently (GB,
+for example, under-predicts at-risk students at that threshold). I would instead choose the
+threshold on the inner validation folds, either to maximize F1 or to reach a target recall,
+since for an early-warning system missing an at-risk student is likely more costly than a
+false alarm.
+
+\paragraph{If you had more time, what new scope item or technique would you try, and why?}
+I would like to try learning a Bayes net and the reinforcement-learning resource-allocation
+task. A Bayes net would model how factors such as past failures, absences, going out and
+study time depend on each other, instead of only predicting the label. It would also give
+probabilities with an explicit model of uncertainty, which would be easier to explain to a
+school than a stacked ensemble. The RL task is the natural next step after prediction: once
+at-risk students can be flagged, the real question is how to allocate limited support
+(such as tutoring or extra classes) to improve outcomes, which can be framed as an MDP and
+solved by learning a policy.
+
+%=====================================================================
+\begin{thebibliography}{99}
+%=====================================================================
+\bibitem{ambroise2002} C.~Ambroise and G.~J.~McLachlan.
+Selection bias in gene extraction on the basis of microarray gene-expression data.
+\emph{Proceedings of the National Academy of Sciences}, 99(10):6562--6566, 2002.
+
+\bibitem{bouckaert2004} R.~R.~Bouckaert and E.~Frank.
+Evaluating the replicability of significance tests for comparing learning algorithms.
+In \emph{Advances in Knowledge Discovery and Data Mining (PAKDD)}, LNCS 3056, pp.~3--12. Springer, 2004.
+
+\bibitem{breiman2001} L.~Breiman. Random forests. \emph{Machine Learning}, 45(1):5--32, 2001.
+
+\bibitem{cortez2008} P.~Cortez and A.~Silva.
+Using data mining to predict secondary school student performance.
+In \emph{Proceedings of the 5th Future Business Technology Conference (FUBUTEC)}, pp.~5--12, Porto, Portugal, 2008.
+
+\bibitem{friedman2001} J.~H.~Friedman.
+Greedy function approximation: A gradient boosting machine.
+\emph{Annals of Statistics}, 29(5):1189--1232, 2001.
+
+\bibitem{grinsztajn2022} L.~Grinsztajn, E.~Oyallon, and G.~Varoquaux.
+Why do tree-based models still outperform deep learning on typical tabular data?
+In \emph{Advances in Neural Information Processing Systems 35 (Datasets and Benchmarks Track)}, 2022.
+
+\bibitem{guyon2002} I.~Guyon, J.~Weston, S.~Barnhill, and V.~Vapnik.
+Gene selection for cancer classification using support vector machines.
+\emph{Machine Learning}, 46:389--422, 2002.
+
+\bibitem{guyon2003} I.~Guyon and A.~Elisseeff.
+An introduction to variable and feature selection.
+\emph{Journal of Machine Learning Research}, 3:1157--1182, 2003.
+
+\bibitem{he2015} K.~He, X.~Zhang, S.~Ren, and J.~Sun.
+Delving deep into rectifiers: Surpassing human-level performance on ImageNet classification.
+In \emph{Proceedings of the IEEE International Conference on Computer Vision (ICCV)}, pp.~1026--1034, 2015.
+
+\bibitem{kingma2015} D.~P.~Kingma and J.~Ba.
+Adam: A method for stochastic optimization.
+In \emph{International Conference on Learning Representations (ICLR)}, 2015.
+
+\bibitem{nadeau2003} C.~Nadeau and Y.~Bengio.
+Inference for the generalization error.
+\emph{Machine Learning}, 52(3):239--281, 2003.
+
+\bibitem{pedregosa2011} F.~Pedregosa et al.
+Scikit-learn: Machine learning in Python.
+\emph{Journal of Machine Learning Research}, 12:2825--2830, 2011.
+
+\bibitem{russell2021} S.~Russell and P.~Norvig.
+\emph{Artificial Intelligence: A Modern Approach}, 4th edition. Pearson, 2021.
+
+\bibitem{srivastava2014} N.~Srivastava, G.~Hinton, A.~Krizhevsky, I.~Sutskever, and R.~Salakhutdinov.
+Dropout: A simple way to prevent neural networks from overfitting.
+\emph{Journal of Machine Learning Research}, 15:1929--1958, 2014.
+
+\bibitem{wolpert1992} D.~H.~Wolpert. Stacked generalization.
+\emph{Neural Networks}, 5(2):241--259, 1992.
+
+\end{thebibliography}
+\end{document}

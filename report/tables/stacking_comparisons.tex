@@ -1,0 +1,16 @@
+\begin{tabular}{llcccccc}
+\toprule
+ & & \multicolumn{3}{c}{ROC-AUC} & \multicolumn{3}{c}{F1} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Model & vs. & $\Delta$ & wins & $p$ & $\Delta$ & wins & $p$ \\
+\midrule
+Stacking (GB, RF, LR) & GB (Phase 1) & +0.023 & 21/25 & 0.077 & +0.081 & 21/25 & 0.048 \\
+Stacking (GB, RF, LR) & RF (Phase 1, scratch) & +0.001 & 10/25 & 0.945 & +0.060 & 23/25 & 0.052 \\
+Stacking (GB, RF, LR) & Logistic regression & +0.007 & 16/25 & 0.615 & -0.009 & 9/25 & 0.728 \\
+Stacking (GB, RF, LR) & Soft voting (GB, RF, LR) & -0.003 & 7/25 & 0.336 & +0.041 & 18/25 & 0.260 \\
+Stacking (GB, RF, LR, MLP) & Stacking (GB, RF, LR) & +0.001 & 14/25 & 0.726 & -0.002 & 4/25 & 0.719 \\
+Stacking + RFE (GB, RF, LR, MLP) & Stacking (GB, RF, LR) & +0.001 & 11/25 & 0.956 & +0.019 & 15/25 & 0.471 \\
+Stacking + RFE (GB, RF, LR, MLP) & GB (Phase 1) & +0.024 & 18/25 & 0.247 & +0.100 & 23/25 & 0.012 \\
+Stacking + RFE (GB, RF, LR, MLP) & RF (Phase 1, scratch) & +0.002 & 11/25 & 0.918 & +0.079 & 22/25 & 0.029 \\
+\bottomrule
+\end{tabular}
